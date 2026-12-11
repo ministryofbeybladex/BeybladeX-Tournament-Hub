@@ -92,8 +92,18 @@ function doPost(e) {
       var winnerSheet = getWinnerSheet();
       var winnerHeaders = trimmed(winnerSheet.getRange(1, 1, 1, winnerSheet.getLastColumn()).getValues()[0]);
       if (winnerHeaders.indexOf('approved') === -1) throw new Error('ยังไม่ได้รัน setupWinners');
-      winnerSheet.appendRow(winnerRow(p, winnerHeaders));
-      winnerSheet.getRange(winnerSheet.getLastRow(), winnerHeaders.indexOf('approved') + 1).insertCheckboxes();
+      // ตั้งรูปแบบแถวใหม่เป็นข้อความ (@) ก่อนเขียน: Sheet ไม่แปลงเป็นตัวเลข/วันที่เอง และไม่ต้องใส่ ' นำหน้า
+      // (คอลัมน์ที่ตั้งเป็น Plain text อยู่แล้วจะเก็บ ' เป็นตัวอักษรจริง ทำให้ชื่อเดียวกันนับแยกกัน)
+      var row = winnerRow(p, winnerHeaders);
+      var lock = LockService.getScriptLock();
+      lock.waitLock(10000);
+      try {
+        var r = winnerSheet.getLastRow() + 1;
+        winnerSheet.getRange(r, 1, 1, row.length).setNumberFormat('@').setValues([row]);
+        winnerSheet.getRange(r, winnerHeaders.indexOf('approved') + 1).setNumberFormat('General').setValue(false).insertCheckboxes();
+      } finally {
+        lock.releaseLock();
+      }
       return json({ ok: true });
     }
     if (p.kind === 'profile') {
@@ -196,7 +206,7 @@ function winnersCsv(values) {
   var lines = [WINNER_FIELDS.map(cell).join(',')];
   values.slice(1).forEach(function (row) {
     if (approved === -1 || row[approved] !== 'TRUE') return;
-    lines.push(cols.map(function (j) { return cell(j === -1 ? '' : row[j]); }).join(','));
+    lines.push(cols.map(function (j) { return cell(j === -1 ? '' : unquote(row[j])); }).join(','));
   });
   return lines.join('\n');
 }
@@ -221,11 +231,29 @@ function winnerRow(p, headers) {
   if (!values.event_name || !values.type || !values.winner_name || !values.blade1 || !values.bit1) {
     throw new Error('กรอกข้อมูลไม่ครบ');
   }
-  // ใส่ ' นำหน้าข้อความ กัน Sheet แปลงเป็นสูตร/ตัวเลข/วันที่เอง
-  return headers.map(function (key) {
-    var v = values.hasOwnProperty(key) ? values[key] : '';
-    return typeof v === 'string' && v !== '' ? "'" + v : v;
-  });
+  return headers.map(function (key) { return values.hasOwnProperty(key) ? values[key] : ''; });
+}
+
+// ' ที่ค้างเป็นตัวอักษรจริงหน้าข้อความ (แถวเก่าที่เขียนแบบใส่ ' นำหน้า) -> ตัดออก
+function unquote(v) {
+  return String(v).replace(/^'+/, '');
+}
+
+// กด Run หนึ่งครั้งในหน้า editor: ตัด ' ที่ค้างอยู่หน้าข้อความในแท็บคอมโบผู้ชนะ (แก้เฉพาะช่องที่มี ' และตั้งเป็นข้อความ กันแปลงเป็นวันที่)
+function cleanWinnerQuotes() {
+  var sheet = getWinnerSheet();
+  var values = sheet.getDataRange().getValues();
+  var fixed = 0;
+  for (var i = 1; i < values.length; i++) {
+    for (var j = 0; j < values[i].length; j++) {
+      var v = values[i][j];
+      if (typeof v === 'string' && v.charAt(0) === "'") {
+        sheet.getRange(i + 1, j + 1).setNumberFormat('@').setValue(unquote(v));
+        fixed++;
+      }
+    }
+  }
+  Logger.log('แก้แล้ว ' + fixed + ' ช่อง');
 }
 
 // กด Run ฟังก์ชันนี้ในหน้า editor หนึ่งครั้ง: เพิ่มคอลัมน์ approved ใน BBXWinnerCombo และติ๊กให้แถวเดิมทั้งหมด
@@ -245,18 +273,18 @@ function setupWinners() {
 
 // ชื่อเดียวกันถ้าต่างแค่ช่องว่าง/ตัวพิมพ์เล็กใหญ่ (ต้องตรงกับ nameKey ในเว็บ)
 function nameKey(s) {
-  return String(s).trim().toLowerCase().replace(/\s+/g, ' ');
+  return unquote(String(s).trim()).trim().toLowerCase().replace(/\s+/g, ' ');
 }
 
 // ช่อง aliases 'A, B' -> ['A', 'B']
 function aliasList(v) {
-  return String(v || '').split(',').map(function (a) { return a.trim(); }).filter(String);
+  return unquote(String(v || '')).split(',').map(function (a) { return a.trim(); }).filter(String);
 }
 
 // แถวในแท็บ Profiles -> [{ name, image, aliases }] (ข้ามหัวตารางและแถวที่ไม่มีทั้งรูปและฉายา)
 function profilesList(values) {
   return values.slice(1).filter(function (r) { return r[0] && (r[1] || aliasList(r[2]).length); })
-    .map(function (r) { return { name: String(r[0]), image: String(r[1] || ''), aliases: aliasList(r[2]) }; });
+    .map(function (r) { return { name: unquote(r[0]), image: String(r[1] || ''), aliases: aliasList(r[2]) }; });
 }
 
 // เลขแถว (เริ่ม 1 แบบ Sheet) ของชื่อนี้หรือฉายานี้ในแท็บ Profiles, 0 ถ้ายังไม่มี
